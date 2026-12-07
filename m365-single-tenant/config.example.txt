@@ -1,0 +1,7 @@
+$TenantId = 12345678-abcd-1234-abcd-0123456789abcd
+$AppId = 12345678-1234-abcd-1234-0123456789abcd
+$CertificateThumbprint = AA123456ABC12345ABC41B4F20E4B2D1
+$blocklistAPIkey = DinBlocklistAPIkey
+$BlocklistFile = C:\Scripts\_Task scheduler\Blocklist.txt
+$blocklistdomain = blocklistdomain.local
+$NamedLocationPrefix = HelseCERT-Blocklist

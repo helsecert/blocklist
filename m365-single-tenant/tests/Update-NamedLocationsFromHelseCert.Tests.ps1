@@ -11,17 +11,15 @@ try {
     $scriptText = $scriptText.Replace('#Requires -Modules Microsoft.Graph.Authentication, Microsoft.Graph.Identity.SignIns', '')
     $scriptText = $scriptText.Replace('$configfil = "C:\Scripts\_Task scheduler\config.txt"', "`$configfil = '$config'")
     Set-Content -Path $testScript -Value $scriptText
-    @(
-        '$TenantId = tenant'
-        '$AppId = app'
-        '$CertificateThumbprint = thumbprint'
-        '$NBPpass = key'
-        '$smtpserver = smtp'
-        '$smtpto = recipient@example.com'
-        '$smtpfrom = sender@example.com'
-        "`$NamedLocations = $download"
+    $baseConfig = @(
+        '$TenantId = 11111111-1111-1111-1111-111111111111'
+        '$AppId = 22222222-2222-2222-2222-222222222222'
+        '$CertificateThumbprint = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+        '$blocklistAPIkey = key'
+        "`$BlocklistFile = $download"
         '$blocklistdomain = example.com'
-    ) | Set-Content $config
+    )
+    $baseConfig | Set-Content $config
 
     $global:HelseCertTestState = @{}
     function Import-Module { param($Name) }
@@ -29,8 +27,11 @@ try {
     function Disconnect-MgGraph {}
     function Write-Host { param($Object, $ForegroundColor) }
     function Write-Warning { param($Message) $global:HelseCertTestState.warnings.Add($Message) }
-    function Invoke-WebRequest { param($Uri) [pscustomobject]@{ Content = $global:HelseCertTestState.content } }
-    function Send-MailMessage { param($SmtpServer, $To, $From, $Subject, $Body, $Encoding) $global:HelseCertTestState.mailSent = $true }
+    function Invoke-WebRequest {
+        param($Uri)
+        $global:HelseCertTestState.requestUri = $Uri
+        [pscustomobject]@{ Content = $global:HelseCertTestState.content }
+    }
     function Get-MgIdentityConditionalAccessNamedLocation {
         param([switch]$All)
         if ($global:HelseCertTestState.failEnumeration) { throw 'Graph enumeration failed' }
@@ -58,12 +59,13 @@ try {
         foreach ($location in $existing) { $global:HelseCertTestState.existing.Add($location) }
         $global:HelseCertTestState.writes = [System.Collections.Generic.List[object]]::new()
         $global:HelseCertTestState.warnings = [System.Collections.Generic.List[string]]::new()
-        $global:HelseCertTestState.mailSent = $false
         $global:HelseCertTestState.failName = ''
         $global:HelseCertTestState.failEnumeration = $false
     }
 
     $cidrs = @(0..22999 | ForEach-Object { "10.$([math]::Floor($_ / 256)).$($_ % 256).0/24" })
+    $shortCidrs = @(1..11 | ForEach-Object { "192.0.2.$_/32" })
+    $shortList = $shortCidrs -join "`n"
     $smallList = ($cidrs[0..1999] + @('2001:db8::/32', $cidrs[0])) -join "`n"
     Initialize-TestRun $smallList
     & $testScript
@@ -84,7 +86,7 @@ try {
     Assert-True (@($global:HelseCertTestState.writes | Where-Object Operation -eq 'create').Count -eq 8) 'missing locations are created'
     Assert-True ($global:HelseCertTestState.writes[0].Id -eq $existing[0].Id -and $global:HelseCertTestState.writes[2].Id -eq $existing[2].Id) 'mixed run preserves matching IDs'
 
-    Initialize-TestRun '192.0.2.0/24' $existing
+    Initialize-TestRun $shortList $existing
     & $testScript
     Assert-True (@($global:HelseCertTestState.writes | Where-Object Operation -eq 'update').Count -eq 10) 'existing locations updated rather than recreated'
     Assert-True ($global:HelseCertTestState.writes[0].Id -eq $existing[0].Id) 'existing location ID preserved'
@@ -106,12 +108,12 @@ try {
     Assert-True ($actualCidrs.Count -eq 23000 -and @(Compare-Object $cidrs $actualCidrs).Count -eq 0) '23000 ranges are fully represented'
     $existing = @($global:HelseCertTestState.existing)
 
-    Initialize-TestRun '192.0.2.0/24' $existing
+    Initialize-TestRun $shortList $existing
     & $testScript
-    Assert-True ($global:HelseCertTestState.writes.Count -eq 20 -and $global:HelseCertTestState.writes[19].Body.IpRanges[0].CidrAddress -eq '192.0.2.0/24') 'existing surplus locations are updated after shrink'
+    Assert-True ($global:HelseCertTestState.writes.Count -eq 20 -and $global:HelseCertTestState.writes[19].Body.IpRanges[0].CidrAddress -in $shortCidrs) 'existing surplus locations are updated after shrink'
 
     $duplicate = [pscustomobject]@{ Id = 'other-id'; DisplayName = 'helsecert-blocklist-01' }
-    Initialize-TestRun '192.0.2.0/24' ($existing + $duplicate)
+    Initialize-TestRun $shortList ($existing + $duplicate)
     try {
         & $testScript
         throw 'Expected duplicate names to fail'
@@ -122,7 +124,7 @@ try {
     }
 
     $countryLocation = [pscustomobject]@{ Id = 'country'; DisplayName = 'HelseCERT-Blocklist-01'; AdditionalProperties = @{ '@odata.type' = '#microsoft.graph.countryNamedLocation' } }
-    Initialize-TestRun '192.0.2.0/24' @($countryLocation)
+    Initialize-TestRun $shortList @($countryLocation)
     try {
         & $testScript
         throw 'Expected country location to fail'
@@ -131,7 +133,7 @@ try {
         Assert-True ($_.Exception.Message -match 'ikke IP-basert' -and $global:HelseCertTestState.writes.Count -eq 0) 'non-IP locations cause no writes'
     }
 
-    Initialize-TestRun '192.0.2.0/24'
+    Initialize-TestRun $shortList
     $global:HelseCertTestState.failEnumeration = $true
     try {
         & $testScript
@@ -142,10 +144,96 @@ try {
     }
 
     Initialize-TestRun ''
-    & $testScript
-    Assert-True ($global:HelseCertTestState.writes.Count -eq 0 -and $global:HelseCertTestState.mailSent) 'empty download sends mail without writing'
+    try {
+        & $testScript
+        throw 'Expected empty download to fail'
+    }
+    catch {
+        Assert-True ($_.Exception.Message -match 'Blokkeringslisten mangler eller er tom' -and $global:HelseCertTestState.writes.Count -eq 0) 'empty download fails without writing'
+    }
 
-    Initialize-TestRun '192.0.2.0/24' $existing
+    foreach ($content in @(($shortCidrs[0..9] -join "`n"), (($shortCidrs[0..9] + @($shortCidrs[0])) -join "`n"))) {
+        Initialize-TestRun $content
+        try {
+            & $testScript
+            throw 'Expected too few unique CIDRs to fail'
+        }
+        catch {
+            Assert-True ($_.Exception.Message -match 'mer enn 10 unike' -and $global:HelseCertTestState.writes.Count -eq 0) 'ten unique CIDRs fail without Graph writes'
+        }
+    }
+
+    foreach ($invalid in @('<a href="/v3">v3</a>', '192.0.2.999/32', '192.0.2.1/33', '2001:db8::/129', '192.0.2.1', 'fe80::1%1/128')) {
+        Initialize-TestRun (($shortCidrs + $invalid) -join "`n")
+        try {
+            & $testScript
+            throw 'Expected invalid CIDR to fail'
+        }
+        catch {
+            Assert-True ($_.Exception.Message -match 'ugyldig CIDR-oppføring' -and $global:HelseCertTestState.writes.Count -eq 0) 'invalid download fails without Graph writes'
+        }
+    }
+
+    foreach ($case in @(
+        @{ Setting = '$AppId = '; Message = '$AppId mangler eller er tom' }
+        @{ Setting = '$TenantId = not-a-guid'; Message = 'Ugyldig $TenantId' }
+        @{ Setting = '$AppId = 00000000-0000-0000-0000-000000000000'; Message = 'Ugyldig $AppId' }
+        @{ Setting = '$CertificateThumbprint = invalid'; Message = 'Ugyldig $CertificateThumbprint' }
+        @{ Setting = '$blocklistAPIkey = DinBlocklistAPIkey'; Message = '$blocklistAPIkey har fortsatt en eksempelverdi' }
+        @{ Setting = '$BlocklistFile = '; Message = '$BlocklistFile mangler eller er tom' }
+        @{ Setting = '$blocklistdomain = example.com/v3'; Message = '$blocklistdomain må være et vertsnavn' }
+        @{ Setting = '$blocklistdomain = https://example.com'; Message = '$blocklistdomain må være et vertsnavn' }
+    )) {
+        ($baseConfig + $case.Setting) | Set-Content $config
+        Initialize-TestRun $shortList
+        try {
+            & $testScript
+            throw 'Expected invalid configuration to fail'
+        }
+        catch {
+            Assert-True ($_.Exception.Message.Contains($case.Message) -and $global:HelseCertTestState.writes.Count -eq 0) 'invalid configuration fails without Graph writes'
+        }
+    }
+    $pwsh = (Get-Process -Id $PID).Path
+    & $pwsh -NoLogo -NoProfile -NonInteractive -File $testScript 2>$null
+    Assert-True ($LASTEXITCODE -ne 0) 'invalid configuration returns a non-zero process exit code'
+
+    ($baseConfig + '$blocklistAPIkey = key=with&symbols') | Set-Content $config
+    Initialize-TestRun $shortList
+    & $testScript
+    Assert-True ($global:HelseCertTestState.requestUri -match 'apikey=key%3Dwith%26symbols&') 'API key retains and encodes query characters'
+
+    $legacyConfig = @($baseConfig | Where-Object { $_ -notmatch '^\$(blocklistAPIkey|BlocklistFile)\s*=' }) +
+        @('$NBPpass = legacy=key', "`$NamedLocations = $download")
+    $legacyConfig | Set-Content $config
+    Initialize-TestRun $shortList
+    & $testScript
+    Assert-True ($global:HelseCertTestState.requestUri -match 'apikey=legacy%3Dkey&' -and $global:HelseCertTestState.writes.Count -eq 10) 'legacy config keys remain supported'
+    Assert-True (@($global:HelseCertTestState.warnings | Where-Object { $_ -match 'utdatert' }).Count -eq 2) 'legacy config keys produce migration warnings'
+
+    $legacyDownload = Join-Path $testDir 'legacy-blocklist.txt'
+    ($baseConfig + @('$NBPpass = oldkey', "`$NamedLocations = $legacyDownload")) | Set-Content $config
+    Initialize-TestRun $shortList
+    & $testScript
+    Assert-True ($global:HelseCertTestState.requestUri -match 'apikey=key&' -and -not (Test-Path $legacyDownload)) 'new config keys take precedence regardless of order'
+
+    foreach ($case in @(
+        @{ Setting = '$blocklistAPIkey = '; Message = '$blocklistAPIkey mangler eller er tom' }
+        @{ Setting = '$BlocklistFile = '; Message = '$BlocklistFile mangler eller er tom' }
+    )) {
+        ($legacyConfig + $case.Setting) | Set-Content $config
+        Initialize-TestRun $shortList
+        try {
+            & $testScript
+            throw 'Expected empty new setting to fail'
+        }
+        catch {
+            Assert-True ($_.Exception.Message.Contains($case.Message) -and $global:HelseCertTestState.writes.Count -eq 0) 'empty new setting does not silently fall back to legacy setting'
+        }
+    }
+    $baseConfig | Set-Content $config
+
+    Initialize-TestRun $shortList $existing
     $global:HelseCertTestState.failName = 'HelseCERT-Blocklist-02'
     try {
         & $testScript
@@ -155,7 +243,7 @@ try {
         Assert-True ($_.Exception.Message -match 'Graph update failed' -and $global:HelseCertTestState.writes.Count -eq 1) 'update failure stops further writes'
     }
 
-    Initialize-TestRun '192.0.2.0/24'
+    Initialize-TestRun $shortList
     $global:HelseCertTestState.failName = 'HelseCERT-Blocklist-02'
     try {
         & $testScript
@@ -164,6 +252,27 @@ try {
     catch {
         Assert-True ($_.Exception.Message -match 'Graph create failed' -and $global:HelseCertTestState.writes.Count -eq 1) 'create failure stops further writes'
     }
+
+    Add-Content $config '$NamedLocationPrefix = Org.[test]'
+    $customExisting = @(
+        [pscustomobject]@{ Id = 'custom'; DisplayName = 'Org.[test]-01' }
+        [pscustomobject]@{ Id = 'surplus'; DisplayName = 'Org.[test]-20' }
+        [pscustomobject]@{ Id = 'regex-impostor'; DisplayName = 'Orgxt-02' }
+        [pscustomobject]@{ Id = 'old-prefix'; DisplayName = 'HelseCERT-Blocklist-03' }
+    )
+    Initialize-TestRun $shortList $customExisting
+    & $testScript
+    $writes = $global:HelseCertTestState.writes
+    Assert-True ($writes.Count -eq 11 -and $writes[0].Id -eq 'custom' -and $writes[0].Operation -eq 'update') 'custom prefix matches existing location'
+    Assert-True ($writes[1].Body.DisplayName -eq 'Org.[test]-02' -and $writes[1].Operation -eq 'create') 'custom prefix is escaped and used for creation'
+    Assert-True ($writes[10].Id -eq 'surplus' -and $writes[10].Body.IpRanges[0].CidrAddress -in $shortCidrs) 'custom-prefix surplus location is updated'
+    Assert-True (@($writes | Where-Object { $_.Id -in @('regex-impostor', 'old-prefix') }).Count -eq 0) 'other prefixes are not modified'
+
+    Add-Content $config '$NamedLocationPrefix = '
+    Initialize-TestRun $shortList
+    & $testScript
+    Assert-True ($global:HelseCertTestState.writes.Count -eq 10 -and $global:HelseCertTestState.writes[0].Body.DisplayName -eq 'HelseCERT-Blocklist-01') 'empty prefix uses the default'
+
     Write-Output 'All named location tests passed.'
 }
 finally {
