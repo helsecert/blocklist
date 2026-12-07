@@ -45,6 +45,7 @@
     Prefikset HelseCERT-Blocklist kan endres med $NamedLocationPrefix i config.txt.
     Nedlastingen må inneholde mer enn 10 unike, gyldige CIDR-oppføringer før lokasjonene oppdateres.
     Hver Named Location kan inneholde opptil 2000 IP-områder. Alle lokasjonene må legges til manuelt i ein Conditional Access policy.
+    Scriptet varsler om lokasjoner som ikke er eksplisitt referert i noen Conditional Access policy.
     Eksisterende lokasjoner som skal videreføres må få navn etter dette mønsteret før scriptet kjøres.
     https://newhelptech.wordpress.com/2022/03/01/step-by-step-how-to-configuring-conditional-access-policy-to-restrict-access-from-specific-location-in-office-365/ (berre ikkje velg land!)
 
@@ -236,6 +237,7 @@ if ((Test-Path $BlocklistFile) -and (Get-Content $BlocklistFile | Measure-Object
 
     # Overskytende lokasjoner får en oppføring fra listen for å fjerne gamle IP-områder.
     $indices = @(1..$requiredLocations) + @($existingLocations.Keys | Where-Object { $_ -gt $requiredLocations } | Sort-Object)
+    $managedLocations = @()
     foreach ($index in $indices) {
         $displayName = $prefix + ('{0:00}' -f $index)
         $start = ($index - 1) * $chunkSize
@@ -256,6 +258,7 @@ if ((Test-Path $BlocklistFile) -and (Get-Content $BlocklistFile | Measure-Object
         }
 
         if ($existingLocations.ContainsKey($index)) {
+            $locationId = $existingLocations[$index].Id
             write-host "Oppdaterer Named Location $displayName med $($ranges.Count) IP-områder" -ForegroundColor Green
             for ($attempt = 1; $attempt -le 4; $attempt++) {
                 try {
@@ -285,7 +288,31 @@ if ((Test-Path $BlocklistFile) -and (Get-Content $BlocklistFile | Measure-Object
         else {
             write-host "Oppretter Named Location $displayName med $($ranges.Count) IP-områder" -ForegroundColor Green
             $createdLocation = New-MgIdentityConditionalAccessNamedLocation -BodyParameter $params -ErrorAction Stop
-            Write-Warning "Legg $displayName (ID: $($createdLocation.Id)) til i Conditional Access-policyen. Scriptet oppdaterer ikke policyen."
+            if (-not $createdLocation.Id) {
+                throw "Named Location $displayName ble opprettet, men Graph returnerte ingen ID. Kontroller lokasjonen før ny kjøring."
+            }
+            $locationId = $createdLocation.Id
+        }
+        $managedLocations += [pscustomobject]@{ DisplayName = $displayName; Id = $locationId }
+    }
+
+    try {
+        $policies = @(Get-MgIdentityConditionalAccessPolicy -All -ErrorAction Stop)
+    }
+    catch {
+        throw "Named Locations ble oppdatert, men kontroll av Conditional Access-policyer feilet: $($_.Exception.Message)"
+    }
+    $referencedIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($policy in $policies) {
+        if ($policy.Conditions -and $policy.Conditions.Locations) {
+            foreach ($id in @($policy.Conditions.Locations.IncludeLocations) + @($policy.Conditions.Locations.ExcludeLocations)) {
+                if (-not [string]::IsNullOrWhiteSpace($id)) { $null = $referencedIds.Add($id) }
+            }
+        }
+    }
+    foreach ($location in $managedLocations) {
+        if (-not $referencedIds.Contains($location.Id)) {
+            Write-Warning "Named Location $($location.DisplayName) (ID: $($location.Id)) er ikke eksplisitt referert i noen Conditional Access-policy. Legg den til i blokkeringspolicyen."
         }
     }
 } 

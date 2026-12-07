@@ -38,6 +38,11 @@ try {
         if ($global:HelseCertTestState.failEnumeration) { throw 'Graph enumeration failed' }
         $global:HelseCertTestState.existing
     }
+    function Get-MgIdentityConditionalAccessPolicy {
+        param([switch]$All)
+        if ($global:HelseCertTestState.failPolicyEnumeration) { throw 'Policy enumeration failed' }
+        $global:HelseCertTestState.policies
+    }
     function New-MgIdentityConditionalAccessNamedLocation {
         param($BodyParameter)
         if ($BodyParameter.DisplayName -eq $global:HelseCertTestState.failName) {
@@ -75,6 +80,8 @@ try {
         $global:HelseCertTestState.warnings = [System.Collections.Generic.List[string]]::new()
         $global:HelseCertTestState.failName = ''
         $global:HelseCertTestState.failEnumeration = $false
+        $global:HelseCertTestState.failPolicyEnumeration = $false
+        $global:HelseCertTestState.policies = @()
         $global:HelseCertTestState.delays = [System.Collections.Generic.List[int]]::new()
         $global:HelseCertTestState.retryName = ''
         $global:HelseCertTestState.retryAttempts = 0
@@ -96,9 +103,31 @@ try {
     Assert-True (@($ranges | Where-Object { $_.CidrAddress -eq '2001:db8::/32' -and $_.'@odata.type' -eq '#microsoft.graph.iPv6CidrRange' }).Count -eq 1) 'IPv6 type preserved'
     Assert-True (@($ranges | Select-Object -ExpandProperty CidrAddress -Unique).Count -eq 2001) 'all unique CIDRs written once'
     Assert-True ($writes[9].Body.IpRanges.Count -eq 1 -and $writes[9].Body.IpRanges[0].CidrAddress -eq $ranges[0].CidrAddress) 'unused location contains current CIDR only'
-    Assert-True ($global:HelseCertTestState.warnings.Count -eq 10) 'each created location produces a policy warning'
+    Assert-True ($global:HelseCertTestState.warnings.Count -eq 10 -and @($global:HelseCertTestState.warnings | Where-Object { $_ -match 'ikke eksplisitt referert' }).Count -eq 10) 'each unreferenced created location produces a policy warning'
 
     $existing = @($global:HelseCertTestState.existing)
+    Initialize-TestRun $shortList $existing
+    $global:HelseCertTestState.policies = @(
+        [pscustomobject]@{ Conditions = [pscustomobject]@{ Locations = [pscustomobject]@{ IncludeLocations = @($existing[0].Id.ToUpper()); ExcludeLocations = @($existing[1].Id) } } }
+        [pscustomobject]@{ Conditions = $null }
+        [pscustomobject]@{ Conditions = [pscustomobject]@{ Locations = [pscustomobject]@{ IncludeLocations = @('All'); ExcludeLocations = @() } } }
+    )
+    & $testScript
+    $policyWarnings = @($global:HelseCertTestState.warnings | Where-Object { $_ -match 'ikke eksplisitt referert' })
+    Assert-True ($policyWarnings.Count -eq 8) 'included and excluded location IDs are recognized but All is not an explicit reference'
+    Assert-True (@($policyWarnings | Where-Object { $_ -match 'Blocklist-03' }).Count -eq 1) 'unreferenced existing location is reported'
+    Assert-True (@($policyWarnings | Where-Object { $_ -match 'Blocklist-01|Blocklist-02' }).Count -eq 0) 'referenced locations are not reported'
+
+    Initialize-TestRun $shortList $existing
+    $global:HelseCertTestState.failPolicyEnumeration = $true
+    try {
+        & $testScript
+        throw 'Expected policy enumeration to fail'
+    }
+    catch {
+        Assert-True ($_.Exception.Message -match 'kontroll av Conditional Access-policyer feilet.*Policy enumeration failed' -and $global:HelseCertTestState.writes.Count -eq 10) 'policy read failure is explicit after updates'
+    }
+
     Initialize-TestRun $smallList @($existing[0], $existing[2], [pscustomobject]@{ Id = 'unrelated'; DisplayName = 'HelseCERT-Blocklist-other' })
     & $testScript
     Assert-True (@($global:HelseCertTestState.writes | Where-Object Operation -eq 'update').Count -eq 2) 'matching existing locations are updated'
