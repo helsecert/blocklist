@@ -257,7 +257,30 @@ if ((Test-Path $BlocklistFile) -and (Get-Content $BlocklistFile | Measure-Object
 
         if ($existingLocations.ContainsKey($index)) {
             write-host "Oppdaterer Named Location $displayName med $($ranges.Count) IP-områder" -ForegroundColor Green
-            Update-MgIdentityConditionalAccessNamedLocation -NamedLocationId $existingLocations[$index].Id -BodyParameter $params -ErrorAction Stop
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+                try {
+                    Update-MgIdentityConditionalAccessNamedLocation -NamedLocationId $existingLocations[$index].Id -BodyParameter $params -ErrorAction Stop
+                    break
+                }
+                catch {
+                    $statusCode = $null
+                    if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response -and
+                        $_.Exception.Response.PSObject.Properties['StatusCode']) {
+                        $statusCode = [int]$_.Exception.Response.StatusCode
+                    }
+                    elseif ($_.Exception.PSObject.Properties['StatusCode']) {
+                        $statusCode = [int]$_.Exception.StatusCode
+                    }
+                    elseif (($_ | Out-String) -match 'Status:\s*(\d{3})\b') {
+                        $statusCode = [int]$Matches[1]
+                    }
+                    if ($statusCode -notin @(429, 500, 502, 503, 504) -or $attempt -eq 4) { throw }
+
+                    $delay = 5 * [Math]::Pow(2, $attempt - 1)
+                    Write-Warning "Midlertidig Graph-feil ($statusCode) ved oppdatering av $displayName. Forsøk $attempt/4; prøver igjen om $delay sekunder."
+                    Start-Sleep -Seconds $delay
+                }
+            }
         }
         else {
             write-host "Oppretter Named Location $displayName med $($ranges.Count) IP-områder" -ForegroundColor Green

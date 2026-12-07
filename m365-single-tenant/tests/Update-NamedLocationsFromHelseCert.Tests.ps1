@@ -27,6 +27,7 @@ try {
     function Disconnect-MgGraph {}
     function Write-Host { param($Object, $ForegroundColor) }
     function Write-Warning { param($Message) $global:HelseCertTestState.warnings.Add($Message) }
+    function Start-Sleep { param($Seconds) $global:HelseCertTestState.delays.Add([int]$Seconds) }
     function Invoke-WebRequest {
         param($Uri)
         $global:HelseCertTestState.requestUri = $Uri
@@ -39,7 +40,10 @@ try {
     }
     function New-MgIdentityConditionalAccessNamedLocation {
         param($BodyParameter)
-        if ($BodyParameter.DisplayName -eq $global:HelseCertTestState.failName) { throw 'Graph create failed' }
+        if ($BodyParameter.DisplayName -eq $global:HelseCertTestState.failName) {
+            $global:HelseCertTestState.failedAttempts++
+            throw 'Graph create failed Status: 500'
+        }
         $location = [pscustomobject]@{ Id = "id-$($BodyParameter.DisplayName)"; DisplayName = $BodyParameter.DisplayName }
         $global:HelseCertTestState.existing.Add($location)
         $global:HelseCertTestState.writes.Add([pscustomobject]@{ Operation = 'create'; Id = $location.Id; Body = $BodyParameter })
@@ -47,6 +51,16 @@ try {
     }
     function Update-MgIdentityConditionalAccessNamedLocation {
         param($NamedLocationId, $BodyParameter)
+        if ($BodyParameter.DisplayName -eq $global:HelseCertTestState.retryName) {
+            $global:HelseCertTestState.retryAttempts++
+            if ($global:HelseCertTestState.retryAttempts -le $global:HelseCertTestState.failuresBeforeSuccess) {
+                $exception = [System.Exception]::new("Graph update failed Status: $($global:HelseCertTestState.statusCode)")
+                if ($global:HelseCertTestState.structuredStatus) {
+                    $exception | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = $global:HelseCertTestState.statusCode })
+                }
+                throw $exception
+            }
+        }
         if ($BodyParameter.DisplayName -eq $global:HelseCertTestState.failName) { throw 'Graph update failed' }
         $global:HelseCertTestState.writes.Add([pscustomobject]@{ Operation = 'update'; Id = $NamedLocationId; Body = $BodyParameter })
     }
@@ -61,6 +75,11 @@ try {
         $global:HelseCertTestState.warnings = [System.Collections.Generic.List[string]]::new()
         $global:HelseCertTestState.failName = ''
         $global:HelseCertTestState.failEnumeration = $false
+        $global:HelseCertTestState.delays = [System.Collections.Generic.List[int]]::new()
+        $global:HelseCertTestState.retryName = ''
+        $global:HelseCertTestState.retryAttempts = 0
+        $global:HelseCertTestState.failedAttempts = 0
+        $global:HelseCertTestState.structuredStatus = $false
     }
 
     $cidrs = @(0..22999 | ForEach-Object { "10.$([math]::Floor($_ / 256)).$($_ % 256).0/24" })
@@ -243,6 +262,35 @@ try {
         Assert-True ($_.Exception.Message -match 'Graph update failed' -and $global:HelseCertTestState.writes.Count -eq 1) 'update failure stops further writes'
     }
 
+    foreach ($status in @(429, 500, 502, 503, 504)) {
+        Initialize-TestRun $shortList $existing
+        $global:HelseCertTestState.retryName = 'HelseCERT-Blocklist-09'
+        $global:HelseCertTestState.statusCode = $status
+        $global:HelseCertTestState.failuresBeforeSuccess = 2
+        $global:HelseCertTestState.structuredStatus = $status -eq 500
+        & $testScript
+        Assert-True ($global:HelseCertTestState.retryAttempts -eq 3 -and $global:HelseCertTestState.writes.Count -eq 20) 'transient failure recovers and continues updating'
+        Assert-True (($global:HelseCertTestState.delays -join ',') -eq '5,10') 'retry delays increase exponentially'
+    }
+
+    foreach ($status in @(400, 500)) {
+        Initialize-TestRun $shortList $existing
+        $global:HelseCertTestState.retryName = 'HelseCERT-Blocklist-02'
+        $global:HelseCertTestState.statusCode = $status
+        $global:HelseCertTestState.failuresBeforeSuccess = 10
+        try {
+            & $testScript
+            throw 'Expected update failure'
+        }
+        catch {
+            Assert-True ($_.Exception.Message -match "Graph update failed Status: $status" -and $global:HelseCertTestState.writes.Count -eq 1) 'failed update propagates and stops further writes'
+            $expectedAttempts = if ($status -eq 500) { 4 } else { 1 }
+            Assert-True ($global:HelseCertTestState.retryAttempts -eq $expectedAttempts) 'retries are bounded and exclude permanent errors'
+            $expectedDelays = if ($status -eq 500) { '5,10,20' } else { '' }
+            Assert-True (($global:HelseCertTestState.delays -join ',') -eq $expectedDelays) 'no delay follows final failure'
+        }
+    }
+
     Initialize-TestRun $shortList
     $global:HelseCertTestState.failName = 'HelseCERT-Blocklist-02'
     try {
@@ -251,6 +299,7 @@ try {
     }
     catch {
         Assert-True ($_.Exception.Message -match 'Graph create failed' -and $global:HelseCertTestState.writes.Count -eq 1) 'create failure stops further writes'
+        Assert-True ($global:HelseCertTestState.failedAttempts -eq 1 -and $global:HelseCertTestState.delays.Count -eq 0) 'creation is not retried even for HTTP 500'
     }
 
     Add-Content $config '$NamedLocationPrefix = Org.[test]'

@@ -37,6 +37,7 @@ Man trenger:
     - Ved overgang fra en eldre versjon: gi eksisterende blokkeringslokasjoner navn etter mønsteret over før kjøring, slik at de eksisterende IDene og policyreferansene beholdes. Kontroller deretter at alle opprettede lokasjoner er lagt til i policyen. Innstillingene `$NamedLocationId` og `$NamedLocationIds` brukes ikke lenger.
     - Skriptet overskriver innholdet i alle lokasjoner som følger navnemønsteret; ikke bruk disse lokasjonene til andre formål. Ved dupliserte navn stopper skriptet uten å oppdatere lokasjonene.
     - Når listen krymper, beholdes overskytende lokasjoner, men innholdet erstattes med én adresse fra den gjeldende listen slik at gamle adresser ikke forblir blokkert. Ved en Graph-feil under oppdatering kan lokasjonene være delvis oppdatert; rett feilen og kjør skriptet på nytt.
+    - Oppdateringer prøves opptil fire ganger ved HTTP 429, 500, 502, 503 eller 504, med 5, 10 og 20 sekunders ventetid. Andre feil stopper skriptet umiddelbart. Oppretting av lokasjoner prøves ikke på nytt.
     - Skriptet sender ikke e-post; overvåk feil fra den planlagte oppgaven med en egnet varslingsløsning.
     - [Tredjepartsguide](https://newhelptech.wordpress.com/2022/03/01/step-by-step-how-to-configuring-conditional-access-policy-to-restrict-access-from-specific-location-in-office-365/) for å begrense tilgang på denne måten
 
