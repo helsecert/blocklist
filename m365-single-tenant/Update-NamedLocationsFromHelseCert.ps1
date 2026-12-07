@@ -5,7 +5,7 @@
 .DESCRIPTION
     Laster ned blockliste  fra Helse- og KommuneCERT
     Kobler til Microsoft Graph
-    Oppdaterer (overskriver) Named Location i Conditional Access
+    Fordeler blokkeringslisten på Named Locations i Conditional Access
     Sender e-post hvis egen public ip-adresser er inkludert i blocklista
     
     Scriptet er laga for å kjøres som oppgave i Windows Task Scheduler
@@ -16,9 +16,9 @@
     Scriptet anbefales kjørt en gang i timen.
 
 .NOTES
-    Version:        0.6
-    Author:         Sopra Steria, SysIKT KO
-    Updated date:  2025-11-06
+    Version:        0.7
+    Author:         Sopra Steria, SysIKT KO, HelseCERT-Marius
+    Updated date:  2026-12-07
 
     Takk til Alexander Filipin for utgangspunktet til scriptet:
     https://github.com/AlexFilipin/ConditionalAccess/blob/master/Deploy-NamedLocations.ps1
@@ -43,8 +43,9 @@
     https://lazyadmin.nl/powershell/how-to-create-a-powershell-scheduled-task/
     Obs! Brukaren som kjører scriptet må ha sertifikatet oppretta i førre steg i sin personlige sert-store.
 
-    Det må lages ein "tom" Named Location og opprettes ein eigen Condtional Access policy som hindrer all pålogging frå IPane i den Named Location.
-    ID'en til Named Location finner man ved å kjøre: Get-MgIdentityConditionalAccessNamedLocation -All
+    Scriptet oppretter eller oppdaterer HelseCERT-Blocklist-01 til -10, og oppretter ti til ved behov.
+    Hver Named Location kan inneholde opptil 2000 IP-områder. Alle lokasjonene må legges til manuelt i ein Conditional Access policy.
+    Eksisterende lokasjoner som skal videreføres må få navn etter dette mønsteret før scriptet kjøres.
     https://newhelptech.wordpress.com/2022/03/01/step-by-step-how-to-configuring-conditional-access-policy-to-restrict-access-from-specific-location-in-office-365/ (berre ikkje velg land!)
 
 
@@ -62,10 +63,10 @@
     #ved autentisert proxy, og spesifikt brukernavn og passord for proxy, bruk -ProxyCredential parameteret (med credential som argument) til Invoke-WebRequest linja.
     #ved autentisert proxy, og credential til bruker som kjører scriptet også brukes for proxy, bruk -UseDefaultCredentials  som parameter (uten argument) til Invoke-Webrequest linja.
     if ($proxyserver) {
-        Invoke-WebRequest -Uri $blocklisturl -Credential $credential -Proxy $ProxyServer | Select-Object -ExpandProperty Content | Out-File $NamedLocations 
+        Invoke-WebRequest -Uri $blocklisturl -Proxy $ProxyServer | Select-Object -ExpandProperty Content | Out-File $NamedLocations
     }
     else {
-        Invoke-WebRequest -Uri $blocklisturl -Credential $credential | Select-Object -ExpandProperty Content | Out-File $NamedLocations
+        Invoke-WebRequest -Uri $blocklisturl | Select-Object -ExpandProperty Content | Out-File $NamedLocations
     }
 
 #>
@@ -98,7 +99,6 @@ Get-Content $configfil | ForEach-Object {
     elseif ($key -eq '$smtpfrom') { $smtpfrom=$val }
     elseif ($key -eq '$NamedLocations') { $NamedLocations=$val }
     elseif ($key -eq '$blocklistdomain') { $blocklistdomain=$val }
-    elseif ($key -eq '$NamedLocationId') { $NamedLocationId=$val }
   }
 }
 
@@ -113,7 +113,6 @@ if($TenantId -eq "12345678-abcd-1234-abcd-0123456789abcd") {write-error 'Variabe
 if($AppId -eq "12345678-1234-abcd-1234-0123456789abcd") {write-error 'Variabel $AppId ikke endret fra defaultverdi. Gjør dette før kjøring'; Exit}
 if($CertificateThumbprint -eq "AA123456ABC12345ABC41B4F20E4B2D1") {write-error 'Variabel $CertificateThumbprint ikke endret fra defaultverdi. Gjør dette før kjøring'; Exit}
 if($blocklistdomain -eq "blocklistdomain.local") {write-error 'Variabel $blocklistdomain ikke endret fra defaultverdi. Gjør dette før kjøring'; Exit}
-if($NamedLocationId -eq "1234abcd-1234-abcd-1324-abcdf12345") {write-error 'Variabel $blocklistdomain ikke endret fra defaultverdi. Gjør dette før kjøring'; Exit}
 
 # Sett parameter for nedlasting av blocklist fra Helse og KommuneCERT
 $blocklisturl = "https://$blocklistdomain/v3?apikey="+ $NBPpass +"&format=list_cidr&type=ipv4&type=ipv4_cidr&type=ipv6&type=ipv6_cidr&list_name=auth&list_name=default"
@@ -132,12 +131,9 @@ Connect-MgGraph -TenantId $TenantId -AppId $AppId -CertificateThumbprint $Certif
 
 #endregion
 
-$NBPsecpasswd = ConvertTo-SecureString $NBPpass -AsPlainText -Force
-$credential = New-Object System.Management.Automation.PSCredential($NBPuser, $NBPsecpasswd)
-
 # Last ned nyeste blocklist fra Helse- og KommuneCERT
 Write-Host "Laster ned blocklist frå Helse- og KommuneCERT" -ForegroundColor Green
-Invoke-WebRequest -Uri $blocklisturl -Credential $credential | Select-Object -ExpandProperty Content | Out-File $NamedLocations
+Invoke-WebRequest -Uri $blocklisturl -ErrorAction Stop | Select-Object -ExpandProperty Content | Out-File $NamedLocations
 
 # Sjekk om filen er lastet ned og ikkje tom. Dette gjøres for å unngå at scriptet overskriver Named Locations med ei tom fil.
 if ((Test-Path $NamedLocations) -and (Get-Content $NamedLocations | Measure-Object -Line).Lines -gt 0) {
@@ -146,16 +142,35 @@ if ((Test-Path $NamedLocations) -and (Get-Content $NamedLocations | Measure-Obje
     $Locations = Import-Csv -Path $NamedLocations -Delimiter "`t" -Header "cidrAddress"
 
     # Fjerner duplikater
-    $Locations = $Locations | Group-Object -Property cidrAddress | ForEach-Object { $_.Group[0] }
-
-    # Bygge opp body
-    $params = @{
-	"@odata.type" = "#microsoft.graph.ipNamedLocation"
-	DisplayName = "HelseCertBlockList"
-    isTrusted = $false
+    $Locations = @($Locations | Group-Object -Property cidrAddress | ForEach-Object { $_.Group[0] })
+    if ($Locations.Count -eq 0) {
+        throw 'Blokkeringslisten inneholder ingen CIDR-oppføringer. Ingen Named Locations ble oppdatert.'
     }
-	
-    $params.Add("IpRanges",@())
+
+    $chunkSize = 2000
+    $requiredLocations = [int]([Math]::Ceiling($Locations.Count / ($chunkSize * 10)) * 10)
+    $prefix = 'HelseCERT-Blocklist-'
+    $existingLocations = @{}
+    foreach ($location in @(Get-MgIdentityConditionalAccessNamedLocation -All -ErrorAction Stop)) {
+        if ($location.DisplayName -notmatch '^HelseCERT-Blocklist-(0[1-9]|[1-9][0-9]+)$') { continue }
+        $index = 0
+        if (-not [int]::TryParse($Matches[1], [ref]$index)) {
+            throw "Ugyldig indeks i Named Location $($location.DisplayName)."
+        }
+        if ($existingLocations.ContainsKey($index)) {
+            throw "Flere Named Locations heter $($location.DisplayName). Ingen Named Locations ble oppdatert."
+        }
+        if (-not $location.Id) {
+            throw "Named Location $($location.DisplayName) mangler ID. Ingen Named Locations ble oppdatert."
+        }
+        if ($location.AdditionalProperties -and $location.AdditionalProperties['@odata.type'] -and
+            $location.AdditionalProperties['@odata.type'] -ne '#microsoft.graph.ipNamedLocation') {
+            throw "Named Location $($location.DisplayName) er ikke IP-basert. Ingen Named Locations ble oppdatert."
+        }
+        $existingLocations[$index] = $location
+    }
+
+    $allRanges = @(
     # Loop gjennom alle ipane i csv filen
     foreach ($Location in $Locations) {
         $IpRanges = @{}
@@ -169,14 +184,41 @@ if ((Test-Path $NamedLocations) -and (Get-Content $NamedLocations | Measure-Obje
             $IpRanges.add("@odata.type", "#microsoft.graph.iPv4CidrRange")
         }
         $IpRanges.add("CidrAddress", $Location.cidrAddress)
-        $params.IpRanges += $IpRanges
+        $IpRanges
     }
-    
-    $params | ConvertTo-Json -Depth 4 
-    
-    # Oppdater Named Location
-    write-host "Oppdaterer Named Locations" -ForegroundColor Green
-    Update-MgIdentityConditionalAccessNamedLocation -NamedLocationId $NamedLocationId -BodyParameter $params
+    )
+
+    # Overskytende lokasjoner får en oppføring fra listen for å fjerne gamle IP-områder.
+    $indices = @(1..$requiredLocations) + @($existingLocations.Keys | Where-Object { $_ -gt $requiredLocations } | Sort-Object)
+    foreach ($index in $indices) {
+        $displayName = $prefix + ('{0:00}' -f $index)
+        $start = ($index - 1) * $chunkSize
+        $ranges = @(
+            if ($start -lt $allRanges.Count) {
+                $end = [Math]::Min($start + $chunkSize - 1, $allRanges.Count - 1)
+                $allRanges[$start..$end]
+            }
+            else {
+                $allRanges[0]
+            }
+        )
+        $params = @{
+            "@odata.type" = "#microsoft.graph.ipNamedLocation"
+            DisplayName = $displayName
+            isTrusted = $false
+            IpRanges = @($ranges)
+        }
+
+        if ($existingLocations.ContainsKey($index)) {
+            write-host "Oppdaterer Named Location $displayName med $($ranges.Count) IP-områder" -ForegroundColor Green
+            Update-MgIdentityConditionalAccessNamedLocation -NamedLocationId $existingLocations[$index].Id -BodyParameter $params -ErrorAction Stop
+        }
+        else {
+            write-host "Oppretter Named Location $displayName med $($ranges.Count) IP-områder" -ForegroundColor Green
+            $createdLocation = New-MgIdentityConditionalAccessNamedLocation -BodyParameter $params -ErrorAction Stop
+            Write-Warning "Legg $displayName (ID: $($createdLocation.Id)) til i Conditional Access-policyen. Scriptet oppdaterer ikke policyen."
+        }
+    }
 } 
 
 else {
