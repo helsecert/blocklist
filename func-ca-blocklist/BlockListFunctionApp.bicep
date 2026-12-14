@@ -61,8 +61,8 @@ param privateEndpointSubnetPrefix string
 ])
 param flexSkuName string = 'FC1'
 
-@description('PowerShell runtime version (Flex Consumption preview)')
-param powershellVersion string = '7.4'
+@description('PowerShell runtime version for the Flex Consumption app. PowerShell 7.4 reached end of support in Azure Functions on 10 November 2026; use 7.6.')
+param powershellVersion string = '7.6'
 
 @description('Maximum instance count (Flex scale upper bound)')
 @minValue(1)
